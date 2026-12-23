@@ -55,7 +55,8 @@ This is a single-process, single-user engine. A database needs at least two
 buffer frames. Mutating SQL validates syntax, schemas, and values before
 changing records. Successful commands remain in memory until eviction or flush;
 normal CLI exit flushes them. An I/O failure or abrupt process termination can
-leave a partial operation or inconsistent catalogs. There is no atomic commit,
-locking, WAL, or recovery. Do not open the same database in multiple processes.
+leave a partial operation or inconsistent catalogs. There are no indexes,
+concurrent transactions, logging, or crash recovery yet. There is no atomic
+commit or WAL. Do not open the same database in multiple processes.
 Use File allocation/disposal directly only when its pages are not buffered;
 otherwise use BufMgr, which also invalidates cached pages.

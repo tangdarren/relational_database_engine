@@ -1,5 +1,4 @@
 /build/
 /arc
 *.dSYM/
-/.gitignore
-/README.md
+/mydb/
