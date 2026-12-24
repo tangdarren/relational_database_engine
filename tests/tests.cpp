@@ -1,3 +1,4 @@
+#include "btree.h"
 #include "query.h"
 #include <algorithm>
 #include <cstring>
@@ -5,9 +6,12 @@
 #include <functional>
 #include <iostream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unistd.h>
+#include <climits>
 
 using namespace arc;
 namespace {
@@ -379,10 +383,193 @@ void testParserInput() {
     rejects([&] { readStatement(comment, sql); }, "unclosed comment");
     check(parse("SELECT t.email FROM t;").columns[0] == "t.email", "qualified column beginning with e");
 }
+using IndexEntry = std::tuple<int, int, int>;
+IndexEntry entryOf(int key, RID rid) { return {key, rid.pageNo, rid.slotNo}; }
+std::vector<IndexEntry> collect(BTree& tree, std::optional<BTreeBound> lower = std::nullopt,
+                               std::optional<BTreeBound> upper = std::nullopt) {
+    BTreeScan scan(tree);
+    scan.start(lower, upper);
+    std::vector<IndexEntry> rows;
+    int key;
+    RID rid;
+    int previousKey = INT_MIN;
+    RID previousRid{-1, -1};
+    bool first = true;
+    while (scan.next(key, rid)) {
+        if (!first) {
+            check(key > previousKey || (key == previousKey &&
+                  (rid.pageNo > previousRid.pageNo ||
+                   (rid.pageNo == previousRid.pageNo && rid.slotNo > previousRid.slotNo))),
+                  "range scan order");
+        }
+        rows.push_back(entryOf(key, rid));
+        previousKey = key;
+        previousRid = rid;
+        first = false;
+    }
+    scan.end();
+    return rows;
+}
+std::vector<IndexEntry> expectedRange(const std::set<IndexEntry>& reference,
+                                     std::optional<BTreeBound> lower,
+                                     std::optional<BTreeBound> upper) {
+    std::vector<IndexEntry> rows;
+    for (const auto& entry : reference) {
+        int key = std::get<0>(entry);
+        if (lower && (key < lower->key || (key == lower->key && !lower->inclusive))) continue;
+        if (upper && (key > upper->key || (key == upper->key && !upper->inclusive))) break;
+        rows.push_back(entry);
+    }
+    return rows;
+}
+void testBTree() {
+    TempDirectory dir;
+    const std::string path = dir.path + "/index";
+    {
+        DB db;
+        BufMgr buffers(2);
+        createBTreeFile(db, buffers, path);
+        BTree tree(db, buffers, path);
+        check(tree.entryCount() == 0 && tree.height() == 1 && tree.keyType() == Datatype::INTEGER,
+              "empty tree metadata");
+        check(tree.lookup(1).empty() && collect(tree).empty(), "empty lookup and scan");
+        tree.insert(0, {1, 0});
+        std::vector<RID> single = tree.lookup(0);
+        check(single.size() == 1 && single[0].pageNo == 1 && single[0].slotNo == 0, "single key lookup");
+        tree.insert(-5, {1, 1});
+        tree.insert(9, {1, 2});
+        tree.insert(-5, {1, 3});
+        check(tree.lookup(-5).size() == 2, "duplicate keys");
+        rejects([&] { tree.insert(-5, {1, 3}); }, "duplicate key/RID rejected");
+        rejects([&] { tree.insert(1, {0, 0}); }, "invalid RID rejected");
+        tree.remove(9, {1, 2});
+        rejects([&] { tree.remove(9, {1, 2}); }, "missing delete rejected");
+        check(tree.lookup(9).empty() && tree.entryCount() == 3, "delete one pair");
+        check(collect(tree, BTreeBound{-5, true}, BTreeBound{0, true}) ==
+              std::vector<IndexEntry>{{-5, 1, 1}, {-5, 1, 3}, {0, 1, 0}}, "inclusive range");
+        check(collect(tree, BTreeBound{-5, false}, BTreeBound{0, false}) ==
+              std::vector<IndexEntry>{}, "exclusive empty range");
+        check(collect(tree, BTreeBound{-5, false}, BTreeBound{0, true}) ==
+              std::vector<IndexEntry>{{0, 1, 0}}, "exclusive lower inclusive upper");
+        buffers.flushAll();
+        check(tree.rootPage() > 1, "root is stored after the header");
+    }
+    {
+        DB db;
+        BufMgr buffers(2);
+        BTree tree(db, buffers, path);
+        check(tree.entryCount() == 3 && tree.lookup(-5).size() == 2, "reopened duplicates");
+        check(collect(tree) == std::vector<IndexEntry>{{-5, 1, 1}, {-5, 1, 3}, {0, 1, 0}},
+              "reopened ordered scan");
+        buffers.flushAll();
+    }
+    {
+        DB db;
+        BufMgr buffers(2);
+        destroyBTreeFile(db, buffers, path);
+        check(!std::filesystem::exists(path), "destroy index");
+    }
+
+    const std::string grow = dir.path + "/grow";
+    {
+        DB db;
+        BufMgr buffers(3);
+        createBTreeFile(db, buffers, grow);
+        BTree tree(db, buffers, grow);
+        for (int i = 0; i < 200; ++i) tree.insert(7, {2, i});
+        check(tree.lookup(7).size() == 200, "duplicates span leaves");
+        check(tree.height() >= 2, "duplicate leaf splits grow height");
+        for (int i = 199; i >= 0; --i) tree.insert(i - 400, {3, i});
+        check(tree.height() >= 2, "descending inserts split");
+        tree.insert(INT_MIN, {4, 0});
+        tree.insert(INT_MAX, {4, 1});
+        check(tree.lookup(INT_MIN).size() == 1 && tree.lookup(INT_MAX).size() == 1, "int extremes");
+        std::vector<IndexEntry> all = collect(tree);
+        check(all.size() == size_t(tree.entryCount()), "full scan count");
+        check(collect(tree, BTreeBound{INT_MIN, true}, BTreeBound{INT_MIN, true}) ==
+              std::vector<IndexEntry>{{INT_MIN, 4, 0}}, "inclusive min bound");
+        check(collect(tree, BTreeBound{INT_MAX, false}, std::nullopt).empty(), "exclusive max lower");
+        for (int i = 0; i < 200; i += 2) tree.remove(7, {2, i});
+        check(tree.lookup(7).size() == 100, "delete duplicate subset");
+        buffers.flushAll();
+    }
+    {
+        DB db;
+        BufMgr buffers(2);
+        BTree tree(db, buffers, grow);
+        check(tree.lookup(7).size() == 100, "duplicates persist");
+        check(tree.lookup(INT_MIN).size() == 1 && tree.height() >= 2, "root persists after reopen");
+        buffers.flushAll();
+    }
+
+    const std::string tall = dir.path + "/tall";
+    {
+        DB db;
+        BufMgr buffers(2);
+        createBTreeFile(db, buffers, tall);
+        BTree tree(db, buffers, tall);
+        for (int i = 0; i < 6000; ++i) tree.insert(i, {5, i});
+        check(tree.height() >= 3, "multi-level splits");
+        check(tree.lookup(0).size() == 1 && tree.lookup(5999).size() == 1, "tall tree lookup");
+        check(collect(tree, BTreeBound{100, true}, BTreeBound{105, false}).size() == 5,
+              "tall exclusive upper");
+        buffers.flushAll();
+    }
+    {
+        DB db;
+        BufMgr buffers(2);
+        BTree tree(db, buffers, tall);
+        check(tree.entryCount() == 6000 && tree.height() >= 3, "tall tree persists");
+        buffers.flushAll();
+    }
+
+    const std::string randomPath = dir.path + "/random";
+    DB db;
+    BufMgr buffers(2);
+    createBTreeFile(db, buffers, randomPath);
+    BTree tree(db, buffers, randomPath);
+    std::set<IndexEntry> reference;
+    std::mt19937 random(564);
+    for (int step = 0; step < 4000; ++step) {
+        int key = int(random() % 401) - 200;
+        RID rid{int(random() % 20) + 1, int(random() % 40)};
+        IndexEntry entry = entryOf(key, rid);
+        if (!reference.empty() && random() % 3 == 0) {
+            if (reference.count(entry)) {
+                tree.remove(key, rid);
+                reference.erase(entry);
+            }
+        } else if (!reference.count(entry)) {
+            tree.insert(key, rid);
+            reference.insert(entry);
+        } else {
+            rejects([&] { tree.insert(key, rid); }, "random duplicate rejected");
+        }
+        if (step % 50 == 0) {
+            check(tree.entryCount() == int(reference.size()), "random count");
+            check(collect(tree) == std::vector<IndexEntry>(reference.begin(), reference.end()),
+                  "random full scan");
+            std::vector<RID> found = tree.lookup(key);
+            std::vector<RID> expected;
+            for (const auto& item : reference)
+                if (std::get<0>(item) == key) expected.push_back({std::get<1>(item), std::get<2>(item)});
+            check(found.size() == expected.size(), "random lookup count");
+            for (size_t i = 0; i < found.size(); ++i)
+                check(found[i].pageNo == expected[i].pageNo && found[i].slotNo == expected[i].slotNo,
+                      "random lookup RID");
+            BTreeBound lower{key - 3, random() % 2 == 0};
+            BTreeBound upper{key + 3, random() % 2 == 0};
+            check(collect(tree, lower, upper) == expectedRange(reference, lower, upper), "random range");
+        }
+    }
+    buffers.flushAll();
+    check(collect(tree) == std::vector<IndexEntry>(reference.begin(), reference.end()),
+          "random tree before reopen");
+}
 }
 int main() {
     try {
-        testPages(); testDisk(); testBuffer(); testFilters(); testHeap(); testSQL(); testParserInput();
+        testPages(); testDisk(); testBuffer(); testFilters(); testHeap(); testBTree(); testSQL(); testParserInput();
         std::cout << "Passed " << checks << " checks.\n";
         return 0;
     } catch (const std::exception& e) {

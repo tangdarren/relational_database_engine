@@ -24,6 +24,15 @@ No course starter or solution code is included.
   Data pages form a linked list. HeapFileScan walks slots with an optional typed
   filter; InsertFileScan first checks existing pages for room. Empty data pages
   remain linked so later inserts can reuse them.
+- `btree.h/cpp`: a disk-backed B+ tree for signed INT keys. The first page stores
+  the root, key type, height, and entry count. Leaves hold sorted key/RID pairs
+  and sibling links; internal nodes store composite separators so duplicate keys
+  can span pages. Inserts split leaves and internal nodes and grow a new root
+  when needed. Lookup and range scans walk to a leaf and follow sibling links.
+  Deletion removes one key/RID pair and rewrites that leaf. Underfull nodes stay
+  allocated, empty leaves remain on the sibling chain, separators are not
+  tightened, and tree height does not shrink. Pages are loaded and stored one at
+  a time so a two-frame buffer pool is enough.
 - `catalog.h/cpp`: relcat stores relation names and attribute counts; attrcat
   stores relation/attribute names, offsets, types, and lengths. Both are ordinary
   heap files and describe themselves. SQL can read, but cannot modify, catalogs.
@@ -55,8 +64,9 @@ This is a single-process, single-user engine. A database needs at least two
 buffer frames. Mutating SQL validates syntax, schemas, and values before
 changing records. Successful commands remain in memory until eviction or flush;
 normal CLI exit flushes them. An I/O failure or abrupt process termination can
-leave a partial operation or inconsistent catalogs. There are no indexes,
-concurrent transactions, logging, or crash recovery yet. There is no atomic
-commit or WAL. Do not open the same database in multiple processes.
+leave a partial operation or inconsistent catalogs. The B+ tree is a storage
+structure only; CREATE INDEX and SQL index access are not implemented yet.
+There are no concurrent transactions, logging, or crash recovery. There is no
+atomic commit or WAL. Do not open the same database in multiple processes.
 Use File allocation/disposal directly only when its pages are not buffered;
 otherwise use BufMgr, which also invalidates cached pages.

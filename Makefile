@@ -3,7 +3,7 @@ CPPFLAGS ?= -I.
 CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra -Wpedantic
 LDFLAGS ?=
 
-SOURCES = page.cpp db.cpp buf.cpp heapfile.cpp catalog.cpp parser/parser.cpp query.cpp
+SOURCES = page.cpp db.cpp buf.cpp heapfile.cpp btree.cpp catalog.cpp parser/parser.cpp query.cpp
 OBJECTS = $(SOURCES:%.cpp=build/%.o)
 
 .PHONY: all test clean sanitize
