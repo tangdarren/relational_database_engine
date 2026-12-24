@@ -12,6 +12,8 @@ INSERT INTO demo VALUES (1, 'Ada; Lovelace', 9.5);
 INSERT INTO demo (score, id, name) VALUES (8, 2, 'Grace');
 SELECT name FROM demo WHERE score >= 9;
 DELETE FROM demo WHERE id = 2;
+CREATE INDEX demo_id ON demo(id);
+SELECT name FROM demo WHERE id = 1;
 QUIT;
 SQL
 "$arc" "$tmp/db" < "$tmp/input.sql" > "$tmp/output"
@@ -23,9 +25,13 @@ name
 Ada; Lovelace
 1 row(s).
 1 row(s) deleted.
+Index created.
+name
+Ada; Lovelace
+1 row(s).
 TEXT
 diff -u "$tmp/expected" "$tmp/output"
-printf 'SELECT id FROM demo;\n' | "$arc" "$tmp/db" > "$tmp/reopened"
+printf 'SELECT id FROM demo WHERE id = 1;\n' | "$arc" "$tmp/db" > "$tmp/reopened"
 printf 'id\n1\n1 row(s).\n' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/reopened"
 # A bad statement reports failure; the next complete statement still runs.

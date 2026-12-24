@@ -25,6 +25,15 @@ RelDesc attrcatSchema() {
                         {"attrtype", Datatype::INTEGER, 4, 68},
                         {"attrlen", Datatype::INTEGER, 4, 72}}};
 }
+RelDesc indcatSchema() {
+    return {"indcat", {{"idxname", Datatype::STRING, 32, 0},
+                       {"relname", Datatype::STRING, 32, 32},
+                       {"attrname", Datatype::STRING, 32, 64}}};
+}
+IndexDesc readIndex(const Record& record) {
+    require(record.size() == 96, "invalid index catalog record");
+    return {readName(record.data()), readName(record.data() + 32), readName(record.data() + 64)};
+}
 }
 bool validName(const std::string& name) {
     if (name.empty() || name.size() > MAXNAME) return false;
@@ -33,7 +42,9 @@ bool validName(const std::string& name) {
     for (char c : name) if (!letter(c) && !(c >= '0' && c <= '9')) return false;
     return true;
 }
-bool systemTable(const std::string& name) { return name == "relcat" || name == "attrcat"; }
+bool systemTable(const std::string& name) {
+    return name == "relcat" || name == "attrcat" || name == "indcat";
+}
 int RelDesc::recordLength() const {
     int result = 0;
     for (const auto& attr : attrs) result += attr.attrLen;
@@ -47,6 +58,10 @@ std::string Catalog::relationPath(const std::string& name) const {
     require(validName(name), "invalid table name: " + name);
     return (directory_ / name).string();
 }
+std::string Catalog::indexPath(const std::string& name) const {
+    require(validName(name), "invalid index name: " + name);
+    return (directory_ / "indexes" / name).string();
+}
 Catalog::Catalog(DB& db, BufMgr& buffers, const std::string& directory)
     : db_(db), buffers_(buffers), directory_(directory) {
     require(!directory.empty(), "empty database directory");
@@ -59,14 +74,27 @@ Catalog::Catalog(DB& db, BufMgr& buffers, const std::string& directory)
     if (newDatabase) {
         createHeapFile(db_, buffers_, relationPath("relcat"));
         createHeapFile(db_, buffers_, relationPath("attrcat"));
+        createHeapFile(db_, buffers_, relationPath("indcat"));
+        std::filesystem::create_directories(directory_ / "indexes");
         addInfo(relcatSchema());
         addInfo(attrcatSchema());
+        addInfo(indcatSchema());
         buffers_.flushAll();
     }
     require(std::filesystem::exists(relationPath("relcat")) &&
             std::filesystem::exists(relationPath("attrcat")), "database catalogs are missing");
     getInfo("relcat");
     getInfo("attrcat");
+    ensureIndexCatalog();
+    getInfo("indcat");
+}
+void Catalog::ensureIndexCatalog() {
+    std::filesystem::create_directories(directory_ / "indexes");
+    if (std::filesystem::exists(relationPath("indcat"))) return;
+    // Older databases only had relation and attribute catalogs.
+    createHeapFile(db_, buffers_, relationPath("indcat"));
+    addInfo(indcatSchema());
+    buffers_.flushAll();
 }
 bool Catalog::exists(const std::string& name) const {
     HeapFileScan scan(db_, buffers_, relationPath("relcat"));
@@ -157,5 +185,48 @@ void Catalog::createRel(RelDesc schema) {
     }
     createHeapFile(db_, buffers_, relationPath(schema.relName));
     addInfo(schema);
+}
+bool Catalog::indexExists(const std::string& name) const {
+    require(validName(name), "invalid index name: " + name);
+    HeapFileScan scan(db_, buffers_, relationPath("indcat"));
+    scan.startScan();
+    RID rid;
+    while (scan.scanNext(rid)) {
+        if (readIndex(scan.getRecord()).indexName == name) return true;
+    }
+    return false;
+}
+std::vector<IndexDesc> Catalog::indexesOn(const std::string& relName) const {
+    std::vector<IndexDesc> result;
+    HeapFileScan scan(db_, buffers_, relationPath("indcat"));
+    scan.startScan();
+    RID rid;
+    while (scan.scanNext(rid)) {
+        IndexDesc index = readIndex(scan.getRecord());
+        if (index.relName == relName) result.push_back(index);
+    }
+    return result;
+}
+std::optional<IndexDesc> Catalog::indexFor(const std::string& relName, const std::string& attrName) const {
+    for (const auto& index : indexesOn(relName))
+        if (index.attrName == attrName) return index;
+    return std::nullopt;
+}
+void Catalog::validateNewIndex(const IndexDesc& index) const {
+    require(validName(index.indexName) && !systemTable(index.indexName), "invalid or reserved index name");
+    require(!indexExists(index.indexName), "index already exists: " + index.indexName);
+    require(!systemTable(index.relName), "cannot index a system catalog");
+    RelDesc schema = getInfo(index.relName);
+    const AttrDesc& attr = schema.attribute(index.attrName);
+    require(attr.attrType == Datatype::INTEGER, "indexes are supported only on INT columns");
+    require(!indexFor(index.relName, index.attrName), "column already has an index");
+}
+void Catalog::addIndex(const IndexDesc& index) {
+    InsertFileScan indexes(db_, buffers_, relationPath("indcat"));
+    Record record(96, 0);
+    writeName(record.data(), index.indexName);
+    writeName(record.data() + 32, index.relName);
+    writeName(record.data() + 64, index.attrName);
+    indexes.insertRecord(record);
 }
 }

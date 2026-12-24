@@ -34,12 +34,22 @@ No course starter or solution code is included.
   tightened, and tree height does not shrink. Pages are loaded and stored one at
   a time so a two-frame buffer pool is enough.
 - `catalog.h/cpp`: relcat stores relation names and attribute counts; attrcat
-  stores relation/attribute names, offsets, types, and lengths. Both are ordinary
-  heap files and describe themselves. SQL can read, but cannot modify, catalogs.
+  stores relation/attribute names, offsets, types, and lengths; indcat stores
+  index name, table, and INT column. These are ordinary heap files and describe
+  themselves. SQL can read, but cannot modify, catalogs. Index files live in an
+  `indexes/` subdirectory of the database. Older databases without indcat gain
+  an empty index catalog on open.
 - `parser/`: handwritten tokenizer and parser, with an ordinary Statement struct.
-- `query.h/cpp`: QU_Select projects during a filtered heap scan; QU_Insert builds
-  a fixed-width row in schema order; QU_Delete deletes matching scan records.
-  `main.cpp` reads statements from a terminal or redirected input.
+  CREATE INDEX name ON table(column) is accepted for one column.
+- `query.h/cpp`: QU_Select projects during a scan; QU_Insert builds a fixed-width
+  row in schema order; QU_Delete deletes matching records. CREATE INDEX builds a
+  B+ tree from the current heap, then publishes indcat metadata. INSERT adds
+  each new key/RID to the table's indexes; DELETE removes the exact old pair
+  before a recycled slot can be reused. Equality and range predicates on an
+  indexed INT column fetch RIDs from the tree, load heap records, and reapply
+  the original filter. `!=`, unindexed columns, and missing indexes use a heap
+  scan. Indexed scans may return rows in key/RID order. `main.cpp` reads
+  statements from a terminal or redirected input.
 
 ## Small departures from the course interfaces
 
@@ -51,8 +61,9 @@ objects pin pages only while needed rather than keeping headers pinned. SELECT
 streams output instead of building a temporary result relation.
 
 The SQL subset uses familiar single-table syntax. Qualified column names and
-parenthesized projection lists work; aliases, SELECT INTO, LOAD, and other course
-utilities are not implemented. Duplicate projection rows are retained. Types
+parenthesized projection lists work; aliases, SELECT INTO, LOAD, DROP INDEX, and
+other course utilities are not implemented. Duplicate projection rows are
+retained. There is no cost-based optimizer. Types
 are signed 32-bit INT, IEEE 32-bit REAL, and zero-padded fixed-width CHAR.
 Names are folded to lowercase, limited to 32 ASCII letters/digits/underscores,
 and cannot begin with a digit. All persistent numeric fields use little-endian
@@ -64,9 +75,10 @@ This is a single-process, single-user engine. A database needs at least two
 buffer frames. Mutating SQL validates syntax, schemas, and values before
 changing records. Successful commands remain in memory until eviction or flush;
 normal CLI exit flushes them. An I/O failure or abrupt process termination can
-leave a partial operation or inconsistent catalogs. The B+ tree is a storage
-structure only; CREATE INDEX and SQL index access are not implemented yet.
-There are no concurrent transactions, logging, or crash recovery. There is no
-atomic commit or WAL. Do not open the same database in multiple processes.
+leave a partial operation or inconsistent catalogs. A normal shutdown flushes
+heap files and indexes together. CREATE INDEX does not publish metadata if the
+build fails, but there is still no atomic multi-page commit. There are no
+concurrent transactions, logging, or crash recovery. There is no atomic commit
+or WAL. Do not open the same database in multiple processes.
 Use File allocation/disposal directly only when its pages are not buffered;
 otherwise use BufMgr, which also invalidates cached pages.

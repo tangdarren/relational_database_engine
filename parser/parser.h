@@ -13,9 +13,10 @@ struct Condition {
     Literal value;
 };
 struct Statement {
-    enum class Kind { CREATE, SELECT, INSERT, DELETE, QUIT };
+    enum class Kind { CREATE, CREATE_INDEX, SELECT, INSERT, DELETE, QUIT };
     Kind kind;
     std::string table;
+    std::string indexName;
     std::vector<AttrDesc> attributes;
     std::vector<std::string> columns;
     std::vector<Literal> values;

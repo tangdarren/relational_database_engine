@@ -52,6 +52,29 @@ void printValue(std::ostream& out, const AttrDesc& attr, const Record& record) {
         out.write(p, size);
     }
 }
+void printRow(std::ostream& output, const std::vector<AttrDesc>& projection, const Record& record) {
+    for (size_t i = 0; i < projection.size(); ++i) {
+        if (i) output << " | ";
+        printValue(output, projection[i], record);
+    }
+    output << '\n';
+}
+int32_t intKey(const Record& record, const AttrDesc& attr) {
+    require(attr.attrType == Datatype::INTEGER && size_t(attr.attrOffset + 4) <= record.size(),
+            "index key is not an INT field");
+    return readI32(record.data() + attr.attrOffset);
+}
+bool indexable(Operator op) {
+    return op == Operator::EQ || op == Operator::LT || op == Operator::LE ||
+           op == Operator::GT || op == Operator::GE;
+}
+void indexBounds(Operator op, int32_t key, std::optional<BTreeBound>& lower, std::optional<BTreeBound>& upper) {
+    if (op == Operator::EQ) { lower = BTreeBound{key, true}; upper = BTreeBound{key, true}; }
+    else if (op == Operator::GE) lower = BTreeBound{key, true};
+    else if (op == Operator::GT) lower = BTreeBound{key, false};
+    else if (op == Operator::LE) upper = BTreeBound{key, true};
+    else if (op == Operator::LT) upper = BTreeBound{key, false};
+}
 }
 Database::Database(const std::string& directory, size_t frames)
     : buffers_(databaseFrames(frames)), catalog_(db_, buffers_, directory) {}
@@ -62,6 +85,10 @@ bool Database::execute(const std::string& sql, std::ostream& output) {
     if (statement.kind == Statement::Kind::CREATE) {
         catalog_.createRel({statement.table, statement.attributes});
         output << "Table created.\n";
+        return true;
+    }
+    if (statement.kind == Statement::Kind::CREATE_INDEX) {
+        QU_CreateIndex(statement, output);
         return true;
     }
     RelDesc schema = catalog_.getInfo(statement.table);
@@ -83,6 +110,48 @@ std::optional<Filter> Database::makeFilter(const Statement& statement, const Rel
     const auto& attr = schema.attribute(columnName(condition.column, schema));
     return Filter{attr.attrOffset, attr.attrLen, attr.attrType, condition.op, encodeValue(attr, condition.value)};
 }
+std::optional<IndexDesc> Database::usableIndex(const Statement& statement, const RelDesc& schema) const {
+    if (!statement.condition || !indexable(statement.condition->op)) return std::nullopt;
+    const auto& attr = schema.attribute(columnName(statement.condition->column, schema));
+    if (attr.attrType != Datatype::INTEGER) return std::nullopt;
+    return catalog_.indexFor(schema.relName, attr.attrName);
+}
+void Database::insertIndexEntries(const RelDesc& schema, const Record& record, RID rid) {
+    for (const auto& index : catalog_.indexesOn(schema.relName)) {
+        BTree tree(db_, buffers_, catalog_.indexPath(index.indexName));
+        tree.insert(intKey(record, schema.attribute(index.attrName)), rid);
+    }
+}
+void Database::deleteIndexEntries(const RelDesc& schema, const Record& record, RID rid) {
+    for (const auto& index : catalog_.indexesOn(schema.relName)) {
+        BTree tree(db_, buffers_, catalog_.indexPath(index.indexName));
+        tree.remove(intKey(record, schema.attribute(index.attrName)), rid);
+    }
+}
+void Database::QU_CreateIndex(const Statement& statement, std::ostream& output) {
+    require(statement.columns.size() == 1, "CREATE INDEX needs exactly one column");
+    IndexDesc index{statement.indexName, statement.table, statement.columns[0]};
+    catalog_.validateNewIndex(index);
+    RelDesc schema = catalog_.getInfo(index.relName);
+    const AttrDesc& attr = schema.attribute(index.attrName);
+    const std::string path = catalog_.indexPath(index.indexName);
+    if (std::filesystem::exists(path)) destroyBTreeFile(db_, buffers_, path);
+    createBTreeFile(db_, buffers_, path);
+    try {
+        {
+            BTree tree(db_, buffers_, path);
+            HeapFileScan scan(db_, buffers_, catalog_.relationPath(schema.relName));
+            scan.startScan();
+            RID rid;
+            while (scan.scanNext(rid)) tree.insert(intKey(scan.getRecord(), attr), rid);
+        }
+        catalog_.addIndex(index);
+    } catch (...) {
+        try { destroyBTreeFile(db_, buffers_, path); } catch (...) {}
+        throw;
+    }
+    output << "Index created.\n";
+}
 void Database::QU_Insert(const Statement& statement, const RelDesc& schema, std::ostream& output) {
     std::vector<std::string> columns = statement.columns;
     if (columns.empty()) for (const auto& attr : schema.attrs) columns.push_back(attr.attrName);
@@ -97,7 +166,8 @@ void Database::QU_Insert(const Statement& statement, const RelDesc& schema, std:
         std::copy(value.begin(), value.end(), record.begin() + attr.attrOffset);
     }
     InsertFileScan insert(db_, buffers_, catalog_.relationPath(schema.relName));
-    insert.insertRecord(record);
+    RID rid = insert.insertRecord(record);
+    insertIndexEntries(schema, record, rid);
     output << "1 row inserted.\n";
 }
 void Database::QU_Select(const Statement& statement, const RelDesc& schema, std::ostream& output) {
@@ -105,34 +175,75 @@ void Database::QU_Select(const Statement& statement, const RelDesc& schema, std:
     if (statement.allColumns) projection = schema.attrs;
     else for (const auto& name : statement.columns) projection.push_back(schema.attribute(columnName(name, schema)));
     auto filter = makeFilter(statement, schema);
-    HeapFileScan scan(db_, buffers_, catalog_.relationPath(schema.relName));
-    scan.startScan(filter);
     for (size_t i = 0; i < projection.size(); ++i) {
         if (i) output << " | ";
         output << projection[i].attrName;
     }
     output << '\n';
     size_t count = 0;
-    RID rid;
-    while (scan.scanNext(rid)) {
-        Record record = scan.getRecord();
-        require(record.size() == size_t(schema.recordLength()), "record length does not match schema");
-        for (size_t i = 0; i < projection.size(); ++i) {
-            if (i) output << " | ";
-            printValue(output, projection[i], record);
+    if (auto index = usableIndex(statement, schema)) {
+        HeapFile heap(db_, buffers_, catalog_.relationPath(schema.relName));
+        BTree tree(db_, buffers_, catalog_.indexPath(index->indexName));
+        std::optional<BTreeBound> lower, upper;
+        indexBounds(statement.condition->op, readI32(filter->value.data()), lower, upper);
+        BTreeScan scan(tree);
+        scan.start(lower, upper);
+        int32_t key;
+        RID rid;
+        while (scan.next(key, rid)) {
+            Record record = heap.getRecord(rid);
+            require(record.size() == size_t(schema.recordLength()), "record length does not match schema");
+            if (filter && !filter->matches(record)) continue;
+            printRow(output, projection, record);
+            ++count;
         }
-        output << '\n';
-        ++count;
+        scan.end();
+    } else {
+        HeapFileScan scan(db_, buffers_, catalog_.relationPath(schema.relName));
+        scan.startScan(filter);
+        RID rid;
+        while (scan.scanNext(rid)) {
+            Record record = scan.getRecord();
+            require(record.size() == size_t(schema.recordLength()), "record length does not match schema");
+            printRow(output, projection, record);
+            ++count;
+        }
     }
     output << count << " row(s).\n";
 }
 void Database::QU_Delete(const Statement& statement, const RelDesc& schema, std::ostream& output) {
     auto filter = makeFilter(statement, schema);
-    HeapFileScan scan(db_, buffers_, catalog_.relationPath(schema.relName));
-    scan.startScan(filter);
-    RID rid;
     size_t count = 0;
-    while (scan.scanNext(rid)) { scan.deleteRecord(); ++count; }
+    if (auto index = usableIndex(statement, schema)) {
+        HeapFile heap(db_, buffers_, catalog_.relationPath(schema.relName));
+        BTree tree(db_, buffers_, catalog_.indexPath(index->indexName));
+        std::optional<BTreeBound> lower, upper;
+        indexBounds(statement.condition->op, readI32(filter->value.data()), lower, upper);
+        std::vector<RID> matches;
+        BTreeScan scan(tree);
+        scan.start(lower, upper);
+        int32_t key;
+        RID rid;
+        while (scan.next(key, rid)) matches.push_back(rid);
+        scan.end();
+        for (RID match : matches) {
+            Record record = heap.getRecord(match);
+            if (filter && !filter->matches(record)) continue;
+            heap.deleteRecord(match);
+            deleteIndexEntries(schema, record, match);
+            ++count;
+        }
+    } else {
+        HeapFileScan scan(db_, buffers_, catalog_.relationPath(schema.relName));
+        scan.startScan(filter);
+        RID rid;
+        while (scan.scanNext(rid)) {
+            Record record = scan.getRecord();
+            scan.deleteRecord();
+            deleteIndexEntries(schema, record, rid);
+            ++count;
+        }
+    }
     output << count << " row(s) deleted.\n";
 }
 }

@@ -369,6 +369,104 @@ void testSQL() {
         db.flush();
     }
 }
+std::vector<std::string> resultRows(const std::string& output) {
+    std::istringstream in(output);
+    std::string line;
+    std::vector<std::string> rows;
+    std::getline(in, line);
+    while (std::getline(in, line) && line.find(" row(s).") == std::string::npos) rows.push_back(line);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+void testIndexes() {
+    TempDirectory dir;
+    const std::string path = dir.path + "/indexed";
+    {
+        Database db(path, 2);
+        execute(db, "CREATE TABLE items (id INT, label CHAR(8), score REAL);");
+        check(execute(db, "CREATE INDEX items_id ON items(id);") == "Index created.\n", "index empty table");
+        execute(db, "INSERT INTO items VALUES (3, 'c', 1.5);");
+        execute(db, "INSERT INTO items VALUES (1, 'a', 0.5);");
+        execute(db, "INSERT INTO items VALUES (3, 'd', 2.5);");
+        execute(db, "INSERT INTO items VALUES (-2, 'b', 3.5);");
+        check(resultRows(execute(db, "SELECT label FROM items WHERE id = 3;")) ==
+              std::vector<std::string>{"c", "d"}, "duplicate indexed keys");
+        check(resultRows(execute(db, "SELECT id FROM items WHERE id >= 1;")) ==
+              std::vector<std::string>{"1", "3", "3"}, "indexed inclusive range");
+        check(execute(db, "SELECT id FROM items WHERE id < -2;") == "id\n0 row(s).\n", "indexed empty range");
+        check(resultRows(execute(db, "SELECT id, label FROM items WHERE id <> 1;")) ==
+              std::vector<std::string>{"-2 | b", "3 | c", "3 | d"}, "unindexed not-equal fallback");
+        check(resultRows(execute(db, "SELECT id FROM items WHERE score > 1;")) ==
+              std::vector<std::string>{"-2", "3", "3"}, "unindexed real predicate fallback");
+        execute(db, "CREATE TABLE plain (id INT, label CHAR(8), score REAL);");
+        execute(db, "INSERT INTO plain VALUES (3, 'c', 1.5);");
+        execute(db, "INSERT INTO plain VALUES (1, 'a', 0.5);");
+        execute(db, "INSERT INTO plain VALUES (3, 'd', 2.5);");
+        execute(db, "INSERT INTO plain VALUES (-2, 'b', 3.5);");
+        std::vector<std::string> queries = {
+            "SELECT * FROM items WHERE id = 3;",
+            "SELECT label FROM items WHERE id > 0;",
+            "SELECT id FROM items WHERE id <= 1;",
+            "SELECT id FROM items WHERE id < 3;",
+            "SELECT id FROM items WHERE id >= -2;",
+            "SELECT * FROM items;"
+        };
+        for (const auto& sql : queries) {
+            std::string indexed = sql;
+            std::string unindexed = sql;
+            unindexed.replace(unindexed.find("items"), 5, "plain");
+            check(resultRows(execute(db, indexed)) == resultRows(execute(db, unindexed)),
+                  "indexed and unindexed results match: " + sql);
+        }
+        check(execute(db, "DELETE FROM items WHERE id = 1;") == "1 row(s) deleted.\n", "indexed delete");
+        execute(db, "INSERT INTO items VALUES (9, 'reuse', 4.0);");
+        check(execute(db, "SELECT label FROM items WHERE id = 1;") == "label\n0 row(s).\n",
+              "deleted key stays gone after slot reuse");
+        check(execute(db, "SELECT label FROM items WHERE id = 9;") == "label\nreuse\n1 row(s).\n",
+              "reused slot is indexed under the new key");
+        execute(db, "CREATE TABLE filled (id INT, name CHAR(4));");
+        execute(db, "INSERT INTO filled VALUES (5, 'aa');");
+        execute(db, "INSERT INTO filled VALUES (5, 'bb');");
+        execute(db, "INSERT INTO filled VALUES (8, 'cc');");
+        check(execute(db, "CREATE INDEX filled_id ON filled(id);") == "Index created.\n",
+              "index populated table");
+        check(resultRows(execute(db, "SELECT name FROM filled WHERE id = 5;")) ==
+              std::vector<std::string>{"aa", "bb"}, "index built from existing duplicates");
+        std::vector<std::string> bad = {
+            "CREATE INDEX items_id ON items(id);",
+            "CREATE INDEX other_id ON items(id);",
+            "CREATE INDEX bad ON items(label);",
+            "CREATE INDEX bad ON items(score);",
+            "CREATE INDEX bad ON missing(id);",
+            "CREATE INDEX bad ON items(nope);",
+            "CREATE INDEX 1bad ON items(id);",
+            "CREATE INDEX relcat ON items(id);",
+            "CREATE INDEX idx ON relcat(attrcnt);",
+            "CREATE INDEX idx ON items;",
+            "CREATE INDEX idx ON items(id, label);",
+            "CREATE INDEX idx items(id);"
+        };
+        for (const auto& sql : bad) rejects([&] { execute(db, sql); }, sql);
+        check(execute(db, "SELECT idxname, relname, attrname FROM indcat WHERE idxname = 'items_id';") ==
+              "idxname | relname | attrname\nitems_id | items | id\n1 row(s).\n", "index catalog row");
+        db.flush();
+    }
+    {
+        Database db(path, 2);
+        check(resultRows(execute(db, "SELECT label FROM items WHERE id = 3;")) ==
+              std::vector<std::string>{"c", "d"}, "indexed lookup persists");
+        check(execute(db, "SELECT label FROM items WHERE id = 9;") == "label\nreuse\n1 row(s).\n",
+              "index updates persist");
+        execute(db, "INSERT INTO items VALUES (4, 'new', 1);");
+        check(execute(db, "SELECT label FROM items WHERE id = 4;") == "label\nnew\n1 row(s).\n",
+              "insert after reopen updates index");
+        check(execute(db, "DELETE FROM filled WHERE id = 5;") == "2 row(s) deleted.\n",
+              "delete duplicates through index");
+        check(execute(db, "SELECT name FROM filled WHERE id = 5;") == "name\n0 row(s).\n",
+              "deleted duplicates removed from index");
+        db.flush();
+    }
+}
 void testParserInput() {
     std::istringstream input("-- start\nCREATE TABLE t (x CHAR(30));\n/* ignored ; */ INSERT INTO t VALUES ('it''s; fine'); SELECT * FROM t; -- end");
     std::string sql;
@@ -382,6 +480,10 @@ void testParserInput() {
     std::istringstream comment("/* hello");
     rejects([&] { readStatement(comment, sql); }, "unclosed comment");
     check(parse("SELECT t.email FROM t;").columns[0] == "t.email", "qualified column beginning with e");
+    Statement index = parse("CREATE INDEX items_id ON items(id);");
+    check(index.kind == Statement::Kind::CREATE_INDEX && index.indexName == "items_id" &&
+          index.table == "items" && index.columns.size() == 1 && index.columns[0] == "id",
+          "create index parse");
 }
 using IndexEntry = std::tuple<int, int, int>;
 IndexEntry entryOf(int key, RID rid) { return {key, rid.pageNo, rid.slotNo}; }
@@ -569,7 +671,8 @@ void testBTree() {
 }
 int main() {
     try {
-        testPages(); testDisk(); testBuffer(); testFilters(); testHeap(); testBTree(); testSQL(); testParserInput();
+        testPages(); testDisk(); testBuffer(); testFilters(); testHeap(); testBTree(); testSQL();
+        testIndexes(); testParserInput();
         std::cout << "Passed " << checks << " checks.\n";
         return 0;
     } catch (const std::exception& e) {

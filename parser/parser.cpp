@@ -73,31 +73,41 @@ public:
     Statement run() {
         Statement statement{};
         if (accept("create")) {
-            statement.kind = Statement::Kind::CREATE;
-            expect("table");
-            statement.table = identifier();
-            expect("(");
-            do {
-                AttrDesc attr;
-                attr.attrName = identifier();
-                if (accept("int") || accept("integer")) { attr.attrType = Datatype::INTEGER; attr.attrLen = 4; }
-                else if (accept("real") || accept("float")) { attr.attrType = Datatype::FLOAT; attr.attrLen = 4; }
-                else {
-                    expect("char");
-                    attr.attrType = Datatype::STRING;
-                    attr.attrLen = 1;
-                    if (accept("(")) {
-                        require(peek().kind == Token::NUMBER, "expected character length");
-                        const std::string length = take().text;
-                        require(!length.empty() && length.size() <= 3, "invalid character length");
-                        for (char c : length) require(c >= '0' && c <= '9', "invalid character length");
-                        attr.attrLen = std::stoi(length);
-                        expect(")");
+            if (accept("index")) {
+                statement.kind = Statement::Kind::CREATE_INDEX;
+                statement.indexName = identifier();
+                expect("on");
+                statement.table = identifier();
+                expect("(");
+                statement.columns.push_back(identifier());
+                expect(")");
+            } else {
+                statement.kind = Statement::Kind::CREATE;
+                expect("table");
+                statement.table = identifier();
+                expect("(");
+                do {
+                    AttrDesc attr;
+                    attr.attrName = identifier();
+                    if (accept("int") || accept("integer")) { attr.attrType = Datatype::INTEGER; attr.attrLen = 4; }
+                    else if (accept("real") || accept("float")) { attr.attrType = Datatype::FLOAT; attr.attrLen = 4; }
+                    else {
+                        expect("char");
+                        attr.attrType = Datatype::STRING;
+                        attr.attrLen = 1;
+                        if (accept("(")) {
+                            require(peek().kind == Token::NUMBER, "expected character length");
+                            const std::string length = take().text;
+                            require(!length.empty() && length.size() <= 3, "invalid character length");
+                            for (char c : length) require(c >= '0' && c <= '9', "invalid character length");
+                            attr.attrLen = std::stoi(length);
+                            expect(")");
+                        }
                     }
-                }
-                statement.attributes.push_back(attr);
-            } while (accept(","));
-            expect(")");
+                    statement.attributes.push_back(attr);
+                } while (accept(","));
+                expect(")");
+            }
         } else if (accept("insert")) {
             statement.kind = Statement::Kind::INSERT;
             expect("into");
